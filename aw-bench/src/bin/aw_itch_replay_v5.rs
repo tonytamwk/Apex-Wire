@@ -3,7 +3,7 @@ use std::fs::File;
 use std::hint::black_box;
 use std::io::Read;
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
@@ -176,9 +176,19 @@ fn run_mmap_replay(file_path: &str, num_threads: usize, max_messages: usize) {
         println!("  msg limit           : {}", max_messages);
     }
 
-    let chunk_size = buf.len() / num_threads;
+    // Partitioning: every thread frames the whole file from byte 0 and updates
+    // only the stocks it owns (stock_locate % num_threads == t). The previous
+    // version cut the file into equal byte ranges, so every thread after the
+    // first started parsing mid-message (on 07302019 it lost 52,991 messages and
+    // 52,856 order events at 4 threads), and one stock's book was spread across
+    // threads that each saw only part of its order flow. Now each book lives in
+    // exactly one thread, and the signal checksums below are the same for any
+    // thread count.
     let total_parsed = Arc::new(AtomicU64::new(0));
     let total_events = Arc::new(AtomicU64::new(0));
+    let ofi_sum = Arc::new(AtomicI64::new(0));
+    let mp_sum = Arc::new(AtomicU64::new(0));
+    let quoted_books = Arc::new(AtomicU64::new(0));
 
     let start_time = Instant::now();
     let mut handles = Vec::new();
@@ -186,25 +196,43 @@ fn run_mmap_replay(file_path: &str, num_threads: usize, max_messages: usize) {
     for t in 0..num_threads {
         let total_p = Arc::clone(&total_parsed);
         let total_e = Arc::clone(&total_events);
+        let ofi_s = Arc::clone(&ofi_sum);
+        let mp_s = Arc::clone(&mp_sum);
+        let quoted = Arc::clone(&quoted_books);
         let ptr_val = buf.as_ptr() as usize;
         let buf_len = buf.len();
 
-        let t_start = t * chunk_size;
-        let t_end = if t == num_threads - 1 { buf_len } else { (t + 1) * chunk_size };
-
         let handle = thread::spawn(move || {
             let thread_buf: &[u8] =
-                // SAFETY: reconstruct slice within bounded range of read-only mmap
-                unsafe { std::slice::from_raw_parts((ptr_val + t_start) as *const u8, t_end - t_start) };
+                // SAFETY: reconstruct the full slice of the read-only mmap, which outlives the threads
+                unsafe { std::slice::from_raw_parts(ptr_val as *const u8, buf_len) };
 
             let mut offset = 0;
-            let mut local_parsed = 0u64;
+            let mut framed = 0usize;
             let mut local_events = 0u64;
             let mut book_states: Vec<BookState> = (0..MAX_LOCATES).map(|_| BookState::new()).collect();
             let mut event = MarketEvent::default();
+            // Ownership as a table lookup: a per-message `% num_threads` is a 64-bit
+            // division and cost ~13% single-threaded on 07302019.
+            let owned: Vec<bool> = (0..MAX_LOCATES).map(|loc| loc % num_threads == t).collect();
 
-            while offset + 2 <= thread_buf.len() && (local_parsed as usize) < (max_messages / num_threads) {
-                if parse_msg(thread_buf, &mut offset, &mut event) {
+            while offset + 2 <= thread_buf.len() && framed < max_messages {
+                let msg_len = u16::from_be_bytes([thread_buf[offset], thread_buf[offset + 1]]) as usize;
+                if offset + 2 + msg_len > thread_buf.len() {
+                    break;
+                }
+                let frame_start = offset;
+                offset += 2 + msg_len;
+                framed += 1;
+                if msg_len < 11 {
+                    continue;
+                }
+                let owner = u16::from_be_bytes([thread_buf[frame_start + 3], thread_buf[frame_start + 4]]) as usize;
+                if !owned[owner] {
+                    continue;
+                }
+                let mut msg_offset = frame_start;
+                if parse_msg(thread_buf, &mut msg_offset, &mut event) {
                     let locate = event.stock_locate as usize;
                     if locate < MAX_LOCATES {
                         let state = &mut book_states[locate];
@@ -249,11 +277,25 @@ fn run_mmap_replay(file_path: &str, num_threads: usize, max_messages: usize) {
                     }
                     local_events += 1;
                 }
-                local_parsed += 1;
             }
 
-            total_p.fetch_add(local_parsed, Ordering::Relaxed);
+            let mut local_ofi = 0i64;
+            let mut local_mp = 0u64;
+            let mut local_quoted = 0u64;
+            for state in book_states.iter().skip(t).step_by(num_threads) {
+                local_ofi += state.cumulative_ofi;
+                if state.best_bid_p > 0 && state.best_ask_p < u32::MAX {
+                    local_quoted += 1;
+                    local_mp = local_mp.wrapping_add(state.last_microprice.to_bits());
+                }
+            }
+
+            // Every thread frames the same messages; record the count once.
+            total_p.fetch_max(framed as u64, Ordering::Relaxed);
             total_e.fetch_add(local_events, Ordering::Relaxed);
+            ofi_s.fetch_add(local_ofi, Ordering::Relaxed);
+            mp_s.fetch_add(local_mp, Ordering::Relaxed);
+            quoted.fetch_add(local_quoted, Ordering::Relaxed);
         });
 
         handles.push(handle);
@@ -275,6 +317,10 @@ fn run_mmap_replay(file_path: &str, num_threads: usize, max_messages: usize) {
     println!("  elapsed time            : {:.3?}", elapsed);
     println!("  aggregate throughput    : {:.2} M msg/s", throughput_m);
     println!("  mean pipeline latency   : {:.2} ns / message", latency_ns);
+    println!("  +-------------- SIGNAL CHECKSUMS (same for any thread count) ------------------+");
+    println!("  books with 2-sided quote: {}", quoted_books.load(Ordering::Relaxed));
+    println!("  sum of cumulative OFI   : {}", ofi_sum.load(Ordering::Relaxed));
+    println!("  microprice checksum     : {:x}", mp_sum.load(Ordering::Relaxed));
     println!("  +----------------------------- ENGINE STATUS ---------------------------------+");
     println!("  microstructure signals  : OFI (Cont-Kukanov-Stoikov) + Microprice ENABLED");
     println!("  simd acceleration       : AVX-512 direct store pipelines");
