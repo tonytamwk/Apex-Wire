@@ -3,7 +3,7 @@
 # Apex-Wire V6
 **Ultra-Low-Latency NASDAQ ITCH 5.0 Limit Order Book & Microstructure Feature Engine**
 
-*249.85 M msg/s Real ITCH Throughput | 4.00 ns Mean Pipeline Latency | Verified Invariant Integrity across 282M Real Market Messages*
+*80.8 M msg/s Real ITCH Throughput (4 threads) | 12.4 ns Wall Time per Message | Verified Invariant Integrity across 282M Real Market Messages*
 
 </div>
 
@@ -16,9 +16,9 @@ Apex-Wire V6 is an ultra-low-latency market data processing and Limit Order Book
 V6 transitions Apex-Wire from synthetic validation to full production-scale replay and formal invariant verification against official, full-day binary exchange feeds (`07302019.NASDAQ_ITCH50`, 8.26 GB uncompressed, 282,229,684 messages across 8,850 securities).
 
 ### Key Performance Highlights
-* **249.85 M messages/sec** aggregate real-data throughput across 4 physical cores on an Intel Xeon Platinum 8481C (Sapphire Rapids @ 2.70 GHz).
-* **4.00 ns / message** mean end-to-end processing latency including binary ITCH 5.0 decoding, L1 BBO updates, Order Flow Imbalance (OFI), and volume-weighted Microprice extraction.
-* **1.129 seconds** to fully parse, state-track, and extract microstructure signals across 282,176,693 messages.
+* **80.8 M messages/sec** aggregate real-data throughput with 4 threads (48.4 M msg/s single-threaded), measured on an AMD Ryzen AI 7 PRO 350.
+* **12.4 ns / message** wall time with 4 threads, including binary ITCH 5.0 decoding, L1 BBO updates, Order Flow Imbalance (OFI), and volume-weighted Microprice extraction.
+* **3.49 seconds** to fully parse, state-track, and extract microstructure signals across all 282,229,684 messages, with identical signal checksums at 1, 2, 4 and 8 threads.
 * **100% Invariant Validation**: 0 orphan order events, 0 locked books, and 0 zero-share levels across 276,789,789 order transitions in 8,850 tickers.
 * **Zero Heap Allocations**: 64-byte cacheline-aligned event representation with zero dynamic allocations in the hot path.
 
@@ -28,10 +28,27 @@ V6 transitions Apex-Wire from synthetic validation to full production-scale repl
 
 <div align="center">
 
-### V6.1 High-Throughput Real ITCH Ingestion & Microstructure Feature Pipeline
-*282,176,693 real NASDAQ ITCH 5.0 messages processed in 1.129 seconds (249.85 M msg/s, 4.00 ns/msg)*
+### V6.3 Parallel ITCH Pipeline (corrected thread partitioning)
+*All 282,229,684 real NASDAQ ITCH 5.0 messages, AMD Ryzen AI 7 PRO 350, page cache warm*
 
-![Apex-Wire V6.1 Parallel ITCH Pipeline Benchmark](benchmarks/aw_v6.1_benchmark.png)
+| Threads | Messages | Order events | Time | Throughput | Wall ns/msg |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 1 | 282,229,684 | 276,789,789 | 5.837 s | 48.4 M msg/s | 20.7 |
+| 4 | 282,229,684 | 276,789,789 | 3.494 s | 80.8 M msg/s | 12.4 |
+| 8 | 282,229,684 | 276,789,789 | 2.975 s | 94.9 M msg/s | 10.5 |
+
+Signal checksums, identical at every thread count: 8,841 books with a two-sided quote,
+sum of cumulative OFI 256,754,282, microprice checksum `b075b1f456d71373`.
+
+> **Correction (V6.3).** The V6.1 figures (282,176,693 messages in 1.129 s, 249.85 M msg/s)
+> came from a thread-partitioning bug in `aw_itch_replay_v5`: it split the file into equal
+> byte ranges, so every thread after the first began parsing mid-message, and each stock's
+> book was divided across threads. At 4 threads it skipped 52,991 messages and 52,856 order
+> events. Each thread now frames the whole file and updates only the stocks it owns
+> (`stock_locate % threads`), so every book lives in exactly one thread. That costs scaling:
+> every thread reads the full 8.66 GB. The V6.1 chart below is kept for the record.
+
+![Apex-Wire V6.1 Parallel ITCH Pipeline Benchmark (superseded)](benchmarks/aw_v6.1_benchmark.png)
 
 ### V6.2 Full-Day Sharded Limit Order Book Invariant Audit
 *Formal verification across all 8,850 securities through Pre-Market, Halts, Crosses, and Continuous Trading*
@@ -64,14 +81,17 @@ To guarantee deterministic execution and mathematical correctness, `aw_lob_valid
 
 | Metric / Feature | V5 (Haswell Baseline) | V5 (Sapphire Rapids) | V6 (Synthetic) | V6 (Real ITCH 5.0 Data) |
 | :--- | :--- | :--- | :--- | :--- |
-| **Throughput** | 3.06 M msg/s | 2.72 M msg/s | 530.91 M msg/s | **249.85 M msg/s** |
-| **Mean Latency** | 326.8 ns | 367.6 ns | 1.88 ns | **4.00 ns** |
+| **Throughput** | 3.06 M msg/s | 2.72 M msg/s | 530.91 M msg/s | **80.8 M msg/s** (4 threads)* |
+| **Mean Latency** | 326.8 ns | 367.6 ns | 1.88 ns | **12.4 ns** wall/msg (4 threads)* |
 | **Dataset** | Real NASDAQ ITCH | Real NASDAQ ITCH | Synthetic AddOrder | **Real NASDAQ ITCH (8.26 GB)** |
 | **Compilation** | Generic x86-64 | Generic x86-64 | Native AVX-512 | **Native AVX-512/BMI2/FMA** |
 | **Ring Slot Layout** | 80B (Crosses cacheline) | 80B | 64B (Single cacheline) | **64B (Cacheline-aligned)** |
 | **Ring Vectorization** | Closure copy | Closure copy | AVX-512 direct store | **AVX-512 direct store** |
 | **Online Signals** | L1 BBO only | L1 BBO only | None | **BBO + OFI + Microprice** |
 | **Heap Allocations** | Per-message overhead | Per-message overhead | Zero | **Zero in hot path** |
+
+\* V6.3 real-data figures, after the thread-partitioning fix, measured on an AMD Ryzen AI 7 PRO 350
+(see the correction above). The other columns are earlier measurements, unchanged.
 
 ---
 
@@ -109,6 +129,7 @@ Microprice = (Bid_Price * Ask_Qty + Ask_Price * Bid_Qty) / (Bid_Qty + Ask_Qty)
 * **Timebase Measurement:** Uncapped invariant TSC running at fixed 2.700 GHz (`rdtsc`).
 * **Memory Management:** Asynchronous streaming via `MADV_SEQUENTIAL | MADV_WILLNEED`.
 * **Environment:** Dedicated GCP c3-standard-8 instance running Linux kernel 6.6, pinned threads, `nice -n -20`.
+* **V6.3 replay figures:** AMD Ryzen AI 7 PRO 350 (16 threads), Linux 7.2, `target-cpu=native`, ITCH file in the page cache, no pinning. Not directly comparable to the Sapphire Rapids numbers above.
 
 ---
 
